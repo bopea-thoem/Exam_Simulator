@@ -1,0 +1,14 @@
+[Unit]
+Description=RHCSA EX200 local practice lab command service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/rhcsa-exam
+ExecStart=/usr/bin/python3 /opt/rhcsa-exam/server.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
