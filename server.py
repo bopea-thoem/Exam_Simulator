@@ -1,12 +1,17 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Local RHCSA practice page with a real Bash command endpoint.
 
-Run on a disposable RHEL 9 practice VM. The server only listens on loopback.
+Run on a disposable RHEL 9 practice VM. Loopback mode is intended for Nginx; direct network hosting requires TLS and password authentication.
 """
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
+import binascii
+import hmac
+import ipaddress
 import json
 import os
+import ssl
 import secrets
 import socket
 import subprocess
@@ -16,6 +21,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("RHCSA_PORT", "8765"))
 TOKEN = secrets.token_urlsafe(32)
+AUTH_USER = None
+AUTH_PASSWORD = None
 MAX_COMMAND = 4096
 MAX_OUTPUT = 120_000
 SHELL_CWD = os.path.expanduser("~")
@@ -109,7 +116,30 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, value):
         self.send_bytes(status, json.dumps(value).encode(), "application/json; charset=utf-8")
 
+    def authorized(self):
+        if AUTH_USER is None:
+            return True
+        header = self.headers.get("Authorization", "")
+        try:
+            scheme, encoded = header.split(" ", 1)
+            decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+            username, password = decoded.split(":", 1)
+            valid = scheme.lower() == "basic" and hmac.compare_digest(username, AUTH_USER) and hmac.compare_digest(password, AUTH_PASSWORD)
+        except (ValueError, UnicodeDecodeError, binascii.Error):
+            valid = False
+        if not valid:
+            body = b"Authentication required"
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="RHCSA Practice Lab", charset="UTF-8"')
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        return valid
+
     def do_GET(self):
+        if not self.authorized():
+            return
         if urlparse(self.path).path not in ("/", "/index.html"):
             self.send_error(404)
             return
@@ -121,6 +151,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(200, data.encode("utf-8"), "text/html; charset=utf-8")
 
     def do_POST(self):
+        if not self.authorized():
+            return
         if self.headers.get("X-Lab-Token") != TOKEN:
             self.send_json(403, {"error": "Invalid local session token. Reload the page."})
             return
@@ -169,6 +201,43 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"RHCSA practice lab: http://{HOST}:{PORT}")
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Host the RHCSA EX200 practice lab")
+    parser.add_argument("--host", default=os.environ.get("RHCSA_HOST", HOST))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("RHCSA_PORT", str(PORT))))
+    parser.add_argument("--tls-cert", default=os.environ.get("RHCSA_TLS_CERT"))
+    parser.add_argument("--tls-key", default=os.environ.get("RHCSA_TLS_KEY"))
+    parser.add_argument("--auth-user", default=os.environ.get("RHCSA_AUTH_USER"))
+    parser.add_argument("--auth-password-file", default=os.environ.get("RHCSA_AUTH_PASSWORD_FILE"))
+    args = parser.parse_args()
+
+    try:
+        is_loopback = ipaddress.ip_address(args.host).is_loopback
+    except ValueError:
+        is_loopback = args.host.lower() == "localhost"
+    if not is_loopback and not all((args.tls_cert, args.tls_key, args.auth_user, args.auth_password_file)):
+        parser.error("non-loopback hosting requires --tls-cert, --tls-key, --auth-user, and --auth-password-file")
+    if bool(args.auth_user) != bool(args.auth_password_file):
+        parser.error("--auth-user and --auth-password-file must be provided together")
+
+    if args.auth_password_file:
+        with open(args.auth_password_file, "r", encoding="utf-8") as secret_file:
+            AUTH_PASSWORD = secret_file.read().rstrip("\r\n")
+        if not AUTH_PASSWORD:
+            parser.error("the authentication password file is empty")
+        AUTH_USER = args.auth_user
+
+    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    scheme = "http"
+    if args.tls_cert or args.tls_key:
+        if not (args.tls_cert and args.tls_key):
+            parser.error("--tls-cert and --tls-key must be provided together")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(args.tls_cert, args.tls_key)
+        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+        scheme = "https"
+    print(f"RHCSA practice lab: {scheme}://{args.host}:{args.port}")
     print("Keep this terminal open while using the lab. Press Ctrl+C to stop.")
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    httpd.serve_forever()
+
